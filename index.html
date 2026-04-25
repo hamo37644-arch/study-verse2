@@ -1,0 +1,833 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+    <title>Study Quest · Premium Scholar Edition</title>
+
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;800&display=swap" rel="stylesheet">
+
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
+        import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
+        import { getFirestore, doc, getDoc, setDoc, onSnapshot, collection, query, orderBy, limit, getDocs } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+
+        const firebaseConfig = {
+            apiKey: "AIzaSyDpPjJZ9gQ0snyQbg2jxnYtxOAq3EDTl5g",
+            authDomain: "study-verse-d6eed.firebaseapp.com",
+            projectId: "study-verse-d6eed",
+            storageBucket: "study-verse-d6eed.firebasestorage.app",
+            messagingSenderId: "39752148969",
+            appId: "1:39752148969:web:6959d961b1b479e60d0d78"
+        };
+
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+
+        let currentXP = 0,
+            currentLevel = 1,
+            totalXP = 0,
+            prestige = 0,
+            streak = 0,
+            lastClaimDate = null;
+        let currentUser = null;
+        let unsubscribeListener = null;
+
+        let earnedAchievements = [];
+        let studyCount = 0;
+        let totalMinutesStudied = 0;
+        let displayName = '';
+
+        // Timer state
+        let timerActive = false;
+        let timerPaused = false;
+        let timerSeconds = 0;
+        let timerInterval = null;
+        let timerTargetSeconds = 25 * 60;
+        let timerStartTime = null;
+        let timerCompletionCount = 0;
+        let timerCustomMinutes = 25;       // stores the minutes set when timer started
+        let timerRemainingSeconds = 0;     // for pause/resume
+
+        const ACHIEVEMENTS = {
+            level3: { id: "level3", name: "Curious Mind", desc: "Reach level 3", check: () => currentLevel >= 3, icon: "🧠" },
+            level5: { id: "level5", name: "Novice Scholar", desc: "Reach level 5", check: () => currentLevel >= 5, icon: "📚" },
+            level10: { id: "level10", name: "Apprentice", desc: "Reach level 10", check: () => currentLevel >= 10, icon: "🎓" },
+            level15: { id: "level15", name: "Master Scholar", desc: "Reach level 15", check: () => currentLevel >= 15, icon: "🏅" },
+            prestige1: { id: "prestige1", name: "First Prestige", desc: "Prestige once", check: () => prestige >= 1, icon: "✨" },
+            prestige3: { id: "prestige3", name: "Ascended Master", desc: "Prestige 3 times", check: () => prestige >= 3, icon: "👑" },
+            streak3: { id: "streak3", name: "Getting Started", desc: "3 day streak", check: () => streak >= 3, icon: "🌱" },
+            streak7: { id: "streak7", name: "Weekly Warrior", desc: "7 day streak", check: () => streak >= 7, icon: "🔥" },
+            streak30: { id: "streak30", name: "Monthly Legend", desc: "30 day streak", check: () => streak >= 30, icon: "🏆" },
+            totalXP500: { id: "totalXP500", name: "Hard Worker", desc: "Earn 500 total XP", check: () => totalXP >= 500, icon: "🌟" },
+            totalXP1000: { id: "totalXP1000", name: "Dedicated", desc: "Earn 1000 total XP", check: () => totalXP >= 1000, icon: "💪" },
+            study20: { id: "study20", name: "Study Machine", desc: "Study 20 times", check: () => studyCount >= 20, icon: "⚡" },
+            study50: { id: "study50", name: "Scholar's Path", desc: "Study 50 times", check: () => studyCount >= 50, icon: "📖" },
+            timerMaster: { id: "timerMaster", name: "Focus Champion", desc: "Complete 10 focus timers", check: () => (window._timerCompletions || 0) >= 10, icon: "⏲️" },
+            earlyBird: { id: "earlyBird", name: "Early Bird", desc: "Login before 9 AM", icon: "🌅" },
+        };
+
+        function getToday() {
+            const d = new Date();
+            return `${d.getFullYear()}-${(d.getMonth()+1).toString().padStart(2,'0')}-${d.getDate().toString().padStart(2,'0')}`;
+        }
+
+        function xpNeeded(lvl) { return lvl * 100; }
+        function getBaseXP() { return 10 + (prestige * 4); }
+        function getMultiplier() { return Math.min(2.0, 1.0 + Math.min(1.0, streak * 0.03)); }
+
+        function getInitials(name) {
+            if (!name) return '?';
+            const parts = name.trim().split(/\s+/);
+            if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+            return name.slice(0, 2).toUpperCase();
+        }
+
+        function formatStudyTime(totalMinutes) {
+            if (!totalMinutes || totalMinutes <= 0) return '0 min';
+            const hours = Math.floor(totalMinutes / 60);
+            const mins = totalMinutes % 60;
+            if (hours > 0 && mins > 0) return `${hours} hr ${mins} min`;
+            if (hours > 0) return `${hours} hr`;
+            return `${mins} min`;
+        }
+
+        function getDurationMinutes() {
+            const input = document.getElementById('focusDuration');
+            let mins = 25;
+            if (input) {
+                mins = parseInt(input.value, 10);
+                if (isNaN(mins) || mins < 1) mins = 25;
+                if (mins > 120) mins = 120;
+            }
+            return mins;
+        }
+
+        let msgTimeout;
+        function showMessage(msg, isError = false) {
+            const el = document.getElementById('gameMessage');
+            if (msgTimeout) clearTimeout(msgTimeout);
+            el.innerHTML = isError ? `⚠️ ${msg}` : `✨ ${msg}`;
+            el.classList.add('active');
+            el.style.borderColor = isError ? "#ef4444" : "#10b981";
+            msgTimeout = setTimeout(() => { el.classList.remove('active'); }, 3500);
+        }
+
+        async function saveToCloud() {
+            if (!currentUser) return;
+            window._isLocalUpdate = true;
+            const saveData = {
+                currentXP, currentLevel, totalXP, prestige, streak, lastClaimDate,
+                earnedAchievements, studyCount, totalMinutesStudied, displayName,
+                timerCompletionCount, lastUpdated: new Date().toISOString()
+            };
+            await setDoc(doc(db, "gameSaves", currentUser.uid), saveData, { merge: true });
+
+            const leaderboardName = displayName || currentUser.email.split('@')[0];
+            await setDoc(doc(db, "leaderboard", currentUser.uid), {
+                email: currentUser.email,
+                displayName: leaderboardName,
+                level: currentLevel,
+                totalXP: totalXP,
+                prestige: prestige,
+                streak: streak,
+                totalMinutesStudied: totalMinutesStudied,
+                studyCount: studyCount,
+                lastUpdated: new Date().toISOString()
+            }, { merge: true });
+
+            checkAchievements();
+            loadLeaderboard();
+            window._isLocalUpdate = false;
+        }
+
+        async function loadFromCloud() {
+            if (!currentUser) return;
+            const docSnap = await getDoc(doc(db, "gameSaves", currentUser.uid));
+            if (docSnap.exists()) {
+                const data = docSnap.data();
+                currentXP = data.currentXP ?? 0;
+                currentLevel = data.currentLevel ?? 1;
+                totalXP = data.totalXP ?? 0;
+                prestige = data.prestige ?? 0;
+                streak = data.streak ?? 0;
+                lastClaimDate = data.lastClaimDate ?? null;
+                earnedAchievements = data.earnedAchievements || [];
+                studyCount = data.studyCount ?? 0;
+                totalMinutesStudied = data.totalMinutesStudied ?? 0;
+                displayName = data.displayName || '';
+                timerCompletionCount = data.timerCompletionCount ?? 0;
+                window._timerCompletions = timerCompletionCount;
+                updateUI();
+                checkAchievements();
+                showMessage("Progress synced from cloud");
+            }
+        }
+
+        function setupRealtimeSync() {
+            if (unsubscribeListener) unsubscribeListener();
+            if (!currentUser) return;
+            unsubscribeListener = onSnapshot(doc(db, "gameSaves", currentUser.uid), (docSnap) => {
+                if (docSnap.exists() && !window._isLocalUpdate) {
+                    const data = docSnap.data();
+                    currentXP = data.currentXP ?? 0;
+                    currentLevel = data.currentLevel ?? 1;
+                    totalXP = data.totalXP ?? 0;
+                    prestige = data.prestige ?? 0;
+                    streak = data.streak ?? 0;
+                    lastClaimDate = data.lastClaimDate ?? null;
+                    earnedAchievements = data.earnedAchievements || [];
+                    studyCount = data.studyCount ?? 0;
+                    totalMinutesStudied = data.totalMinutesStudied ?? 0;
+                    displayName = data.displayName || '';
+                    timerCompletionCount = data.timerCompletionCount ?? 0;
+                    window._timerCompletions = timerCompletionCount;
+                    updateUI();
+                    checkAchievements();
+                }
+                window._isLocalUpdate = false;
+            });
+        }
+
+        function updateUI() {
+            const need = xpNeeded(currentLevel);
+            document.getElementById('xpValue').innerText = currentXP;
+            document.getElementById('xpNeeded').innerText = need;
+            document.getElementById('totalXpSpan').innerText = totalXP;
+            document.getElementById('streakCount').innerText = streak;
+            document.getElementById('levelNumber').innerText = currentLevel;
+            document.getElementById('prestigeLevel').innerText = prestige;
+            document.getElementById('streakBonusPercent').innerText = Math.floor((getMultiplier()-1)*100);
+            document.getElementById('levelProgressFill').style.width = `${(currentXP/need)*100}%`;
+
+            const userName = displayName || (currentUser ? currentUser.email.split('@')[0] : 'User');
+            document.getElementById('userEmailDisplay').innerText = userName;
+            document.getElementById('profileInitials').innerText = getInitials(userName);
+            updateAchievementsUI();
+            updateTimerUI();
+        }
+
+        function updateAchievementsUI() {
+            const container = document.getElementById('achievementsList');
+            if (!container) return;
+            container.innerHTML = '';
+            const sorted = Object.values(ACHIEVEMENTS);
+            for (const ach of sorted) {
+                const earned = earnedAchievements.includes(ach.id);
+                const div = document.createElement('div');
+                div.className = `achievement-item ${earned ? 'earned' : 'locked'}`;
+                div.innerHTML = `
+                    <div class="ach-icon-container">${earned ? ach.icon : '🔒'}</div>
+                    <div class="achievement-info">
+                        <div class="achievement-name">${ach.name}</div>
+                        <div class="achievement-desc">${ach.desc}</div>
+                    </div>
+                `;
+                container.appendChild(div);
+            }
+        }
+
+        function checkAchievements() {
+            let changed = false;
+            const hour = new Date().getHours();
+            const justClaimedToday = (lastClaimDate === getToday());
+            if (!earnedAchievements.includes('earlyBird') && justClaimedToday && hour < 9) {
+                earnedAchievements.push('earlyBird');
+                changed = true;
+                showMessage(`Achievement: Early Bird unlocked! 🌅`);
+            }
+
+            for (const ach of Object.values(ACHIEVEMENTS)) {
+                if (!earnedAchievements.includes(ach.id) && ach.check && ach.check()) {
+                    earnedAchievements.push(ach.id);
+                    changed = true;
+                    showMessage(`Unlocked: ${ach.name}! ${ach.icon}`);
+                }
+            }
+
+            if (changed) {
+                updateAchievementsUI();
+                if (currentUser) saveToCloud();
+            }
+        }
+
+        function addXP(amount) {
+            totalXP += amount;
+            currentXP += amount;
+            let need = xpNeeded(currentLevel);
+            let leveled = false;
+            while (currentXP >= need && currentLevel < 999) {
+                currentXP -= need;
+                currentLevel++;
+                need = xpNeeded(currentLevel);
+                showMessage(`🎉 LEVEL UP! You are now Level ${currentLevel}`);
+                leveled = true;
+            }
+            updateUI();
+            if (leveled) checkAchievements();
+            if (currentUser) saveToCloud();
+        }
+
+        function completeStudy(durationMinutes) {
+            let baseReward = getBaseXP() * getMultiplier();
+            let reward = Math.floor(baseReward * (durationMinutes / 25));
+            if (reward < 1) reward = 1;
+            addXP(reward);
+            studyCount++;
+            totalMinutesStudied += durationMinutes;
+            timerCompletionCount++;
+            window._timerCompletions = timerCompletionCount;
+            checkAchievements();
+            showMessage(`⏰ Focus Complete! Earned ${reward} XP`);
+        }
+
+        // ---------- TIMER FUNCTIONS ----------
+        function clearTimerState() {
+            if (timerInterval) clearInterval(timerInterval);
+            timerActive = false;
+            timerPaused = false;
+            timerSeconds = 0;
+            timerStartTime = null;
+            timerRemainingSeconds = 0;
+        }
+
+        function startTimer() {
+            if (timerActive) return; // already running or paused
+            timerCustomMinutes = getDurationMinutes();
+            timerTargetSeconds = timerCustomMinutes * 60;
+            timerActive = true;
+            timerPaused = false;
+            timerStartTime = Date.now();
+            timerSeconds = 0;
+            timerRemainingSeconds = 0;
+
+            if (timerInterval) clearInterval(timerInterval);
+            timerInterval = setInterval(() => {
+                if (timerActive && !timerPaused) {
+                    const now = Date.now();
+                    timerSeconds = Math.floor((now - timerStartTime) / 1000);
+                    updateTimerUI();
+                    if (timerSeconds >= timerTargetSeconds) {
+                        clearInterval(timerInterval);
+                        timerActive = false;
+                        timerPaused = false;
+                        timerSeconds = timerTargetSeconds;
+                        updateTimerUI();
+                        completeStudy(timerCustomMinutes);
+                    }
+                }
+            }, 250);
+            updateTimerUI();
+        }
+
+        function pauseTimer() {
+            if (!timerActive || timerPaused) return;
+            if (timerInterval) clearInterval(timerInterval);
+            const now = Date.now();
+            const elapsed = Math.floor((now - timerStartTime) / 1000);
+            timerRemainingSeconds = Math.max(0, timerTargetSeconds - elapsed);
+            timerSeconds = elapsed;
+            timerPaused = true;
+            updateTimerUI();
+            showMessage("Timer paused ⏸️");
+        }
+
+        function resumeTimer() {
+            if (!timerActive || !timerPaused) return;
+            timerPaused = false;
+            timerStartTime = Date.now() - ((timerTargetSeconds - timerRemainingSeconds) * 1000);
+            if (timerInterval) clearInterval(timerInterval);
+            timerInterval = setInterval(() => {
+                if (timerActive && !timerPaused) {
+                    const now = Date.now();
+                    timerSeconds = Math.floor((now - timerStartTime) / 1000);
+                    updateTimerUI();
+                    if (timerSeconds >= timerTargetSeconds) {
+                        clearInterval(timerInterval);
+                        timerActive = false;
+                        timerPaused = false;
+                        timerSeconds = timerTargetSeconds;
+                        updateTimerUI();
+                        completeStudy(timerCustomMinutes);
+                    }
+                }
+            }, 250);
+            updateTimerUI();
+            showMessage("Timer resumed ▶️");
+        }
+
+        function stopTimer() {
+            if (!timerActive) return;
+            if (timerInterval) clearInterval(timerInterval);
+            timerActive = false;
+            timerPaused = false;
+            timerSeconds = 0;
+            timerStartTime = null;
+            timerRemainingSeconds = 0;
+            updateTimerUI();
+            showMessage("Timer cancelled ❌", true);
+        }
+
+        function updateTimerUI() {
+            const display = document.getElementById('timerDisplay');
+            const actionBtn = document.getElementById('timerActionBtn');
+            const stopBtn = document.getElementById('timerStopBtn');
+
+            if (!display || !actionBtn || !stopBtn) return;
+
+            if (timerActive) {
+                if (timerPaused) {
+                    const mins = Math.floor(timerRemainingSeconds / 60);
+                    const secs = timerRemainingSeconds % 60;
+                    display.innerText = `${mins.toString().padStart(2,'0')}:${secs.toString().padStart(2,'0')}`;
+                    actionBtn.innerText = "▶ RESUME";
+                    actionBtn.onclick = resumeTimer;
+                    stopBtn.style.display = 'inline-block';
+                } else {
+                    const now = Date.now();
+                    timerSeconds = Math.floor((now - timerStartTime) / 1000);
+                    const remaining = Math.max(0, timerTargetSeconds - timerSeconds);
+                    const mins = Math.floor(remaining / 60);
+                    const secs = remaining % 60;
+                    display.innerText = `${mins.toString().padStart(2,'0')}:${secs.toString().padStart(2,'0')}`;
+                    actionBtn.innerText = "⏸️ PAUSE";
+                    actionBtn.onclick = pauseTimer;
+                    stopBtn.style.display = 'inline-block';
+                }
+                actionBtn.style.display = 'inline-block';
+            } else {
+                const mins = getDurationMinutes();
+                display.innerText = `${mins.toString().padStart(2,'0')}:00`;
+                actionBtn.innerText = "▶ START STUDY";
+                actionBtn.onclick = startTimer;
+                actionBtn.style.display = 'inline-block';
+                stopBtn.style.display = 'none';
+            }
+        }
+
+        // Expose to window
+        window.startTimer = startTimer;
+        window.pauseTimer = pauseTimer;
+        window.resumeTimer = resumeTimer;
+        window.stopTimer = stopTimer;
+        // ---------- END TIMER FUNCTIONS ----------
+
+        window.dailyLogin = function() {
+            const today = getToday();
+            if (lastClaimDate === today) {
+                showMessage("Streak already claimed today!", true);
+                return;
+            }
+            let newStreak = 1;
+            if (lastClaimDate) {
+                const yesterday = new Date();
+                yesterday.setDate(yesterday.getDate() - 1);
+                const yStr = `${yesterday.getFullYear()}-${(yesterday.getMonth()+1).toString().padStart(2,'0')}-${yesterday.getDate().toString().padStart(2,'0')}`;
+                if (lastClaimDate === yStr) newStreak = streak + 1;
+            }
+            streak = newStreak;
+            lastClaimDate = today;
+            updateUI();
+            checkAchievements();
+            if (currentUser) saveToCloud();
+            showMessage(`🔥 ${streak} Day Streak!`);
+        };
+
+        window.prestigeFunc = function() {
+            let minRequiredLevel = 3 + (prestige * 1);
+            if (currentLevel < minRequiredLevel) {
+                showMessage(`Need Level ${minRequiredLevel} to Prestige!`, true);
+                return;
+            }
+            prestige++;
+            currentLevel = 1;
+            currentXP = 0;
+            updateUI();
+            checkAchievements();
+            if (currentUser) saveToCloud();
+            showMessage(`✨ PRESTIGE ASCENDED TO ${prestige}! ✨`);
+        };
+
+        window.hardReset = function() {
+            if (confirm("⚠️ Delete ALL progress forever?")) {
+                currentXP = 0; currentLevel = 1; totalXP = 0; prestige = 0; streak = 0; lastClaimDate = null;
+                earnedAchievements = []; studyCount = 0; totalMinutesStudied = 0; displayName = '';
+                timerCompletionCount = 0; window._timerCompletions = 0;
+                clearTimerState();
+                updateUI();
+                if (currentUser) saveToCloud();
+                showMessage("💀 Save wiped.");
+            }
+        };
+
+        window.saveDisplayName = async function() {
+            const input = document.getElementById('displayNameInput');
+            if (!input) return;
+            const newName = input.value.trim();
+            if (!newName) {
+                showMessage("Please enter a display name.", true);
+                return;
+            }
+            displayName = newName;
+            updateUI();
+            if (currentUser) {
+                await saveToCloud();
+                showMessage("Display name updated! 👤");
+            }
+            document.getElementById('displayNameEdit').style.display = 'none';
+        };
+
+        window.editDisplayName = function() {
+            document.getElementById('displayNameEdit').style.display = 'flex';
+            document.getElementById('displayNameInput').value = displayName || (currentUser ? currentUser.email.split('@')[0] : '');
+            document.getElementById('displayNameInput').focus();
+        };
+
+        window.showProfile = function() {
+            if (!currentUser) return;
+            const modal = document.getElementById('profileModal');
+            if (!modal) return;
+
+            const userName = displayName || currentUser.email.split('@')[0];
+            document.getElementById('profInitials').innerText = getInitials(userName);
+            document.getElementById('profUsername').innerText = userName;
+            document.getElementById('profEmail').innerText = currentUser.email;
+            document.getElementById('profLevel').innerText = currentLevel;
+            document.getElementById('profTotalXP').innerText = totalXP;
+            document.getElementById('profPrestige').innerText = prestige;
+            document.getElementById('profStreak').innerText = streak;
+            document.getElementById('profSessions').innerText = studyCount;
+            document.getElementById('profTimeStudied').innerText = formatStudyTime(totalMinutesStudied);
+            document.getElementById('profTimerCompletions').innerText = timerCompletionCount;
+            const achEarned = earnedAchievements.length;
+            const achTotal = Object.keys(ACHIEVEMENTS).length;
+            document.getElementById('profAchievements').innerText = `${achEarned} / ${achTotal}`;
+
+            const creationTime = currentUser.metadata?.creationTime;
+            if (creationTime) {
+                const createdDate = new Date(creationTime);
+                const formatted = createdDate.toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+                document.getElementById('profMemberSince').innerText = formatted;
+                document.getElementById('profMemberRow').style.display = 'flex';
+            } else {
+                document.getElementById('profMemberRow').style.display = 'none';
+            }
+
+            const need = xpNeeded(currentLevel);
+            document.getElementById('profXPValue').innerText = currentXP;
+            document.getElementById('profXPNeeded').innerText = need;
+            document.getElementById('profProgressFill').style.width = `${(currentXP/need)*100}%`;
+
+            modal.style.display = 'flex';
+            document.body.style.overflow = 'hidden';
+        };
+
+        window.closeProfile = function(event) {
+            if (event && event.target !== document.getElementById('profileModal')) return;
+            const modal = document.getElementById('profileModal');
+            if (modal) {
+                modal.style.display = 'none';
+                document.body.style.overflow = '';
+                document.getElementById('displayNameEdit').style.display = 'none';
+            }
+        };
+
+        async function loadLeaderboard() {
+            if (!currentUser) return;
+            const leaderboardQuery = query(collection(db, "leaderboard"), orderBy("totalXP", "desc"), limit(5));
+            const snapshot = await getDocs(leaderboardQuery);
+            const boardList = document.getElementById('leaderboardList');
+            boardList.innerHTML = '';
+            let rank = 1;
+            snapshot.forEach(docSnap => {
+                const data = docSnap.data();
+                const item = document.createElement('div');
+                item.className = 'leaderboard-entry';
+                item.innerHTML = `
+                    <div class="rank-info"><span class="rank-num">#${rank}</span> <strong>${data.displayName || 'Scholar'}</strong></div>
+                    <div class="rank-stats">Lv.${data.level} · ${data.totalXP} XP</div>
+                `;
+                boardList.appendChild(item);
+                rank++;
+            });
+        }
+
+        window.login = async function() {
+            const email = document.getElementById('loginEmail').value;
+            const password = document.getElementById('loginPassword').value;
+            try { await signInWithEmailAndPassword(auth, email, password); } catch(e) { showMessage(e.message, true); }
+        };
+
+        window.signup = async function() {
+            const email = document.getElementById('loginEmail').value;
+            const password = document.getElementById('loginPassword').value;
+            try { await createUserWithEmailAndPassword(auth, email, password); } catch(e) { showMessage(e.message, true); }
+        };
+
+        window.logout = async function() {
+            await signOut(auth);
+            clearTimerState();
+            updateTimerUI();
+        };
+
+        async function updateAuthUI(user) {
+            const authSection = document.getElementById('authSection');
+            const gameSection = document.getElementById('gameplaySection');
+            const header = document.getElementById('userHeader');
+
+            if (user) {
+                authSection.style.display = 'none';
+                gameSection.style.display = 'flex';
+                header.style.display = 'flex';
+                currentUser = user;
+                await loadFromCloud();      // load first, then enable realtime sync
+                setupRealtimeSync();
+                loadLeaderboard();
+            } else {
+                authSection.style.display = 'block';
+                gameSection.style.display = 'none';
+                header.style.display = 'none';
+                currentUser = null;
+            }
+        }
+
+        onAuthStateChanged(auth, updateAuthUI);
+        updateUI();
+    </script>
+
+    <style>
+        :root {
+            --bg: #0a0c14;
+            --card-bg: rgba(22, 27, 45, 0.7);
+            --primary: #6366f1;
+            --accent: #fbbf24;
+            --success: #10b981;
+            --danger: #ef4444;
+            --text-main: #f8fafc;
+            --text-dim: #94a3b8;
+        }
+
+        * { box-sizing: border-box; margin: 0; padding: 0; transition: all 0.2s ease; }
+
+        body {
+            background-color: var(--bg);
+            background-image: radial-gradient(circle at 50% 50%, #1e1b4b 0%, #0a0c14 100%);
+            color: var(--text-main);
+            font-family: 'Plus Jakarta Sans', sans-serif;
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 20px;
+        }
+
+        .game-container { width: 100%; max-width: 500px; display: flex; flex-direction: column; gap: 20px; }
+
+        .glass-card {
+            background: var(--card-bg); backdrop-filter: blur(12px);
+            border: 1px solid rgba(255,255,255,0.08); border-radius: 24px;
+            padding: 20px; box-shadow: 0 10px 30px rgba(0,0,0,0.2);
+        }
+
+        .user-header { display: flex; justify-content: space-between; align-items: center; width: 100%; max-width: 500px; margin-bottom: 10px; gap: 10px; }
+
+        .profile-avatar-btn {
+            width: 38px; height: 38px; border-radius: 50%;
+            background: linear-gradient(135deg, var(--primary), #4f46e5);
+            color: white; border: 2px solid rgba(255,255,255,0.15);
+            font-weight: 800; font-size: 0.85rem; cursor: pointer;
+            display: flex; align-items: center; justify-content: center;
+            flex-shrink: 0; letter-spacing: 0.5px; box-shadow: 0 4px 12px rgba(79,70,229,0.3);
+        }
+        .profile-avatar-btn:hover { transform: scale(1.08); border-color: var(--accent); }
+        .profile-avatar-btn:active { transform: scale(0.94); }
+
+        .user-pill { background: rgba(255,255,255,0.05); padding: 6px 16px; border-radius: 100px; font-size: 0.85rem; color: var(--text-dim); flex: 1; text-align: center; }
+
+        .stats-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+        .stat-item { text-align: center; padding: 10px; background: rgba(0,0,0,0.2); border-radius: 16px; }
+        .stat-label { font-size: 0.65rem; color: var(--text-dim); text-transform: uppercase; letter-spacing: 1px; }
+        .stat-val { font-size: 1.2rem; font-weight: 800; color: var(--accent); display: block; }
+
+        .level-container { display: flex; flex-direction: column; gap: 8px; }
+        .level-top { display: flex; justify-content: space-between; align-items: flex-end; }
+        .level-title { font-size: 0.9rem; font-weight: 600; }
+        .level-num { font-size: 2rem; font-weight: 800; color: var(--primary); line-height: 1; }
+
+        .progress-track { height: 12px; background: rgba(0,0,0,0.3); border-radius: 100px; overflow: hidden; }
+        .progress-fill { height: 100%; background: linear-gradient(90deg, var(--primary), #818cf8); border-radius: 100px; box-shadow: 0 0 15px rgba(99,102,241,0.4); }
+
+        .btn-main { background: linear-gradient(135deg, var(--primary), #4f46e5); color: white; border: none; padding: 20px; border-radius: 20px; font-size: 1.2rem; font-weight: 800; cursor: pointer; box-shadow: 0 4px 15px rgba(79,70,229,0.3); }
+        .btn-main:active { transform: scale(0.96); }
+        .btn-sec { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1); color: var(--text-main); padding: 12px; border-radius: 14px; font-weight: 600; cursor: pointer; flex: 1; }
+        .btn-sec:hover { background: rgba(255,255,255,0.1); }
+        .btn-prestige { border-color: var(--accent); color: var(--accent); }
+        .btn-logout { color: var(--danger); }
+
+        .timer-box { display: flex; align-items: center; justify-content: center; gap: 20px; flex-wrap: wrap; }
+        .timer-display { font-family: monospace; font-size: 1.8rem; font-weight: 800; color: var(--accent); min-width: 100px; text-align: center; }
+
+        #focusDuration { width: 80px; padding: 8px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.1); background: rgba(0,0,0,0.2); color: white; font-weight: 600; text-align: center; }
+
+        .ach-list { display: flex; gap: 12px; overflow-x: auto; padding-bottom: 10px; }
+        .achievement-item { min-width: 100px; height: 120px; background: rgba(0,0,0,0.3); border-radius: 18px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 10px; flex-shrink: 0; }
+        .achievement-item.locked { opacity: 0.4; filter: grayscale(1); }
+        .ach-icon-container { font-size: 1.5rem; margin-bottom: 5px; }
+        .achievement-name { font-size: 0.7rem; font-weight: 700; margin-bottom: 2px; }
+        .achievement-desc { font-size: 0.55rem; color: var(--text-dim); }
+
+        .leaderboard-entry { display: flex; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid rgba(255,255,255,0.05); }
+        .rank-num { color: var(--accent); font-weight: 800; margin-right: 10px; }
+        .rank-stats { font-size: 0.8rem; color: var(--text-dim); }
+
+        .message-toast { position: fixed; bottom: 30px; left: 50%; transform: translateX(-50%) translateY(100px); background: var(--card-bg); border: 1px solid var(--primary); padding: 12px 24px; border-radius: 100px; font-size: 0.9rem; z-index: 1000; opacity: 0; pointer-events: none; }
+        .message-toast.active { transform: translateX(-50%) translateY(0); opacity: 1; }
+
+        .auth-container { text-align: center; }
+        .auth-input { width: 100%; padding: 15px; border-radius: 15px; border: 1px solid rgba(255,255,255,0.1); background: rgba(0,0,0,0.2); color: white; margin-bottom: 10px; }
+
+        .profile-modal-overlay { display: none; position: fixed; inset: 0; z-index: 2000; background: rgba(0,0,0,0.7); backdrop-filter: blur(6px); align-items: center; justify-content: center; padding: 20px; }
+        .profile-card { width: 100%; max-width: 420px; max-height: 85vh; overflow-y: auto; background: rgba(22,27,50,0.95); backdrop-filter: blur(18px); border: 1px solid rgba(255,255,255,0.1); border-radius: 28px; padding: 28px 24px; box-shadow: 0 20px 50px rgba(0,0,0,0.5); text-align: center; }
+
+        .profile-avatar-large { width: 80px; height: 80px; border-radius: 50%; background: linear-gradient(135deg, #6366f1, #a78bfa); color: white; font-size: 2rem; font-weight: 800; display: flex; align-items: center; justify-content: center; margin: 0 auto 14px; border: 3px solid rgba(255,255,255,0.2); box-shadow: 0 8px 24px rgba(99,102,241,0.35); }
+
+        .profile-username { font-size: 1.3rem; font-weight: 800; color: var(--text-main); margin-bottom: 2px; display: flex; align-items: center; justify-content: center; gap: 8px; }
+        .edit-name-icon { cursor: pointer; opacity: 0.6; font-size: 0.9rem; }
+        .edit-name-icon:hover { opacity: 1; transform: scale(1.2); }
+
+        .display-name-edit { display: none; margin: 8px 0 12px; gap: 8px; justify-content: center; }
+        .display-name-edit input { padding: 8px 12px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.2); background: rgba(0,0,0,0.3); color: white; width: 180px; }
+        .display-name-edit button { padding: 6px 14px; border-radius: 10px; background: var(--primary); color: white; border: none; font-weight: 600; cursor: pointer; }
+
+        .profile-email { font-size: 0.78rem; color: var(--text-dim); margin-bottom: 6px; }
+        .profile-member-since { font-size: 0.7rem; color: var(--text-dim); opacity: 0.7; margin-bottom: 18px; display: flex; align-items: center; justify-content: center; gap: 5px; }
+
+        .profile-divider { border: none; border-top: 1px solid rgba(255,255,255,0.06); margin: 16px 0; }
+
+        .profile-stats-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; text-align: center; }
+        .profile-stat-box { background: rgba(0,0,0,0.25); border-radius: 16px; padding: 14px 10px; border: 1px solid rgba(255,255,255,0.04); }
+        .ps-label { font-size: 0.6rem; text-transform: uppercase; letter-spacing: 1px; color: var(--text-dim); margin-bottom: 4px; }
+        .ps-value { font-size: 1.1rem; font-weight: 800; color: var(--accent); }
+        .ps-value.highlight { color: var(--primary); }
+
+        .profile-xp-bar { margin-top: 12px; background: rgba(0,0,0,0.3); border-radius: 100px; height: 10px; overflow: hidden; margin-bottom: 6px; }
+        .profile-xp-bar .progress-fill { height: 100%; background: linear-gradient(90deg, var(--primary), #818cf8); border-radius: 100px; }
+        .profile-xp-text { font-size: 0.65rem; color: var(--text-dim); text-align: center; }
+
+        .btn-close-profile { margin-top: 18px; width: 100%; padding: 12px; border-radius: 14px; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12); color: var(--text-main); font-weight: 700; font-size: 0.9rem; cursor: pointer; }
+        .btn-close-profile:hover { background: rgba(255,255,255,0.12); }
+
+        .ach-list::-webkit-scrollbar { height: 4px; }
+        .ach-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 10px; }
+        .profile-card::-webkit-scrollbar { width: 4px; }
+        .profile-card::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 10px; }
+    </style>
+</head>
+<body>
+
+    <header class="user-header" id="userHeader" style="display:none;">
+        <button class="profile-avatar-btn" onclick="showProfile()" title="View Profile">
+            <span id="profileInitials">?</span>
+        </button>
+        <div class="user-pill">👤 <span id="userEmailDisplay"></span></div>
+        <button class="btn-sec btn-logout" onclick="logout()" style="padding: 6px 12px; font-size: 0.7rem; flex:none;">LOGOUT</button>
+    </header>
+
+    <div class="game-container">
+        <div id="authSection" class="glass-card auth-container">
+            <h2 style="margin-bottom: 20px; color: var(--accent);">Study Quest</h2>
+            <input type="email" id="loginEmail" class="auth-input" placeholder="Email Address">
+            <input type="password" id="loginPassword" class="auth-input" placeholder="Password">
+            <div style="display:flex; gap: 10px;">
+                <button class="btn-main" onclick="login()" style="flex:1; font-size: 1rem; padding: 15px;">Login</button>
+                <button class="btn-sec" onclick="signup()">Sign Up</button>
+            </div>
+        </div>
+
+        <div id="gameplaySection" style="display:none; display: flex; flex-direction: column; gap: 20px;">
+            <div class="glass-card level-container">
+                <div class="level-top">
+                    <div><span class="level-title">Current Level</span><div class="level-num" id="levelNumber">1</div></div>
+                    <div style="text-align: right;"><span class="stat-label">Total XP</span><span class="stat-val" style="font-size: 1rem;" id="totalXpSpan">0</span></div>
+                </div>
+                <div class="progress-track"><div class="progress-fill" id="levelProgressFill"></div></div>
+                <div style="display: flex; justify-content: space-between; font-size: 0.7rem; color: var(--text-dim);">
+                    <span id="xpValue">0</span><span>/ <span id="xpNeeded">100</span> XP</span>
+                </div>
+            </div>
+
+            <div class="stats-grid">
+                <div class="stat-item"><span class="stat-label">Streak</span><span class="stat-val" id="streakCount">0</span></div>
+                <div class="stat-item"><span class="stat-label">Bonus</span><span class="stat-val"><span id="streakBonusPercent">0</span>%</span></div>
+                <div class="stat-item"><span class="stat-label">Prestige</span><span class="stat-val" id="prestigeLevel">0</span></div>
+            </div>
+
+            <div class="glass-card" style="text-align: center;">
+                <div style="margin-bottom: 10px;">
+                    <label for="focusDuration" class="stat-label" style="margin-right: 10px;">Focus Duration (min):</label>
+                    <input type="number" id="focusDuration" value="25" min="1" max="120" step="5">
+                </div>
+                <div class="timer-box">
+                    <div class="timer-display" id="timerDisplay">25:00</div>
+                    <div style="display:flex; gap: 8px;">
+                        <button class="btn-main" id="timerActionBtn" style="font-size: 1rem; padding: 12px 24px;">▶ START STUDY</button>
+                        <button class="btn-sec" id="timerStopBtn" onclick="window.stopTimer()" style="display:none; color: var(--danger);">Stop</button>
+                    </div>
+                </div>
+            </div>
+
+            <div style="display: flex; gap: 10px;">
+                <button class="btn-sec" onclick="dailyLogin()">📅 Claim Streak</button>
+                <button class="btn-sec btn-prestige" onclick="prestigeFunc()">🌟 Prestige</button>
+            </div>
+
+            <div>
+                <h4 class="stat-label" style="margin-bottom: 10px;">Achievements</h4>
+                <div class="ach-list" id="achievementsList"></div>
+            </div>
+
+            <div class="glass-card">
+                <h4 class="stat-label" style="margin-bottom: 10px;">Global Top 5</h4>
+                <div id="leaderboardList"></div>
+            </div>
+
+            <button onclick="hardReset()" style="background:transparent; border:none; color: var(--danger); font-size: 0.6rem; opacity: 0.5; cursor: pointer;">WIPE DATA</button>
+        </div>
+    </div>
+
+    <div id="gameMessage" class="message-toast"></div>
+
+    <!-- PROFILE MODAL -->
+    <div class="profile-modal-overlay" id="profileModal" onclick="closeProfile(event)">
+        <div class="profile-card" onclick="event.stopPropagation()">
+            <div class="profile-avatar-large" id="profInitials">?</div>
+            <div class="profile-username">
+                <span id="profUsername">Scholar</span>
+                <span class="edit-name-icon" onclick="editDisplayName()" title="Edit name">✎</span>
+            </div>
+            <div class="display-name-edit" id="displayNameEdit">
+                <input type="text" id="displayNameInput" placeholder="Your name" maxlength="24">
+                <button onclick="saveDisplayName()">Save</button>
+            </div>
+            <div class="profile-email" id="profEmail">user@email.com</div>
+            <div class="profile-member-since" id="profMemberRow" style="display:none;">📅 <span id="profMemberSince"></span></div>
+            <hr class="profile-divider">
+            <div class="profile-stats-grid">
+                <div class="profile-stat-box"><div class="ps-label">Level</div><div class="ps-value highlight" id="profLevel">1</div></div>
+                <div class="profile-stat-box"><div class="ps-label">Total XP</div><div class="ps-value" id="profTotalXP">0</div></div>
+                <div class="profile-stat-box"><div class="ps-label">Prestige</div><div class="ps-value" id="profPrestige">0</div></div>
+                <div class="profile-stat-box"><div class="ps-label">Streak</div><div class="ps-value" id="profStreak">0</div></div>
+                <div class="profile-stat-box"><div class="ps-label">Study Sessions</div><div class="ps-value highlight" id="profSessions">0</div></div>
+                <div class="profile-stat-box"><div class="ps-label">Time Studied</div><div class="ps-value" id="profTimeStudied">0 min</div></div>
+                <div class="profile-stat-box"><div class="ps-label">Focus Timers</div><div class="ps-value" id="profTimerCompletions">0</div></div>
+                <div class="profile-stat-box"><div class="ps-label">Achievements</div><div class="ps-value" id="profAchievements">0 / 15</div></div>
+            </div>
+            <div class="profile-xp-bar"><div class="progress-fill" id="profProgressFill" style="width: 0%;"></div></div>
+            <div class="profile-xp-text"><span id="profXPValue">0</span> / <span id="profXPNeeded">100</span> XP to next level</div>
+            <button class="btn-close-profile" onclick="document.getElementById('profileModal').style.display='none'; document.body.style.overflow='';">✕ Close Profile</button>
+        </div>
+    </div>
+
+</body>
+</html>
